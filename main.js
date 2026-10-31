@@ -44,7 +44,9 @@
      costs one drawImage of a decoded image per position: no decoder
      seeks at all. */
   var FRAME_FPS = 12, FRAME_COUNT = 840, FRAME_W = 1920, FRAME_H = 1080;
-  var FRAME_VER = "4";     // bump when the frame files are re-extracted
+  var FRAME_VER = "5";     // bump when the frame files are re-extracted
+  var FRAME_DIR = "assets/frames/";
+  var usePortraitSet = false;
   /* Frame format: the set now exists as AVIF (about half the bytes of
      the WebP set at the same quality). A one-pixel AVIF probe image
      decides at runtime; browsers without AVIF (Safari < 16.4 etc.)
@@ -294,7 +296,7 @@
      frame counts toward the loader, so the percentage stays honest.
      If frames essentially cannot load at all, fall back to the
      original video path wholesale. */
-  function frameURL(i) { return "assets/frames/f" + ("0000" + i).slice(-4) + "." + FRAME_EXT + "?v=" + FRAME_VER; }
+  function frameURL(i) { return FRAME_DIR + "f" + ("0000" + i).slice(-4) + "." + FRAME_EXT + "?v=" + FRAME_VER; }
   function startVideoFallback() {
     if (framesGaveUp) return;
     framesGaveUp = true;
@@ -403,8 +405,22 @@
      save-data or 2G-class. (A retina phone's stage is ~1200 device
      px wide, so phones stay on the fast tier where 3840 frames
      would buy nothing.) */
+  /* Portrait phones get a dedicated frame set: the tall centre crop of
+     the footage, pre-rendered from the large sharpened master at phone
+     size (1080x2160) — full-screen with no live upscale of a thin slice
+     (the old cover-crop) and no letterbox band (the interim fix). The
+     set exists as AVIF only; without AVIF the landscape set is used. */
+  function isPortraitPhone() {
+    try {
+      var r = stage.getBoundingClientRect();
+      var w = r.width > 0 ? r.width : window.innerWidth;
+      var h = r.height > 0 ? r.height : window.innerHeight;
+      return h > w && w <= 900;
+    } catch (e) { return false; }
+  }
   function computeHiMode() {
     if (FRAME_EXT !== "avif") return false;
+    if (usePortraitSet) return false;
     try {
       var conn = navigator.connection;
       if (conn && (conn.saveData || conn.effectiveType === "slow-2g" || conn.effectiveType === "2g")) return false;
@@ -414,6 +430,18 @@
     } catch (e) { return false; }
   }
 
+  /* Rotating a phone across the portrait/landscape boundary changes
+     which frame set fits; the sets are chosen once at boot, so a
+     crossing reloads the page onto the right set. */
+  var orientTimer = null;
+  window.addEventListener("orientationchange", function () {
+    clearTimeout(orientTimer);
+    orientTimer = setTimeout(function () {
+      var want = FRAME_EXT === "avif" && isPortraitPhone();
+      if (want !== usePortraitSet) location.reload();
+    }, 350);
+  });
+
   /* Probe AVIF support (async, short timeout), then start the exact
      same anchor-first loader as before — WebP visitors see no change
      in behaviour, AVIF visitors just download ~half the bytes. */
@@ -422,8 +450,15 @@
     function begin() {
       if (finished) return;
       finished = true;
+      usePortraitSet = FRAME_EXT === "avif" && isPortraitPhone();
+      if (usePortraitSet) {
+        FRAME_DIR = "assets/frames-portrait/";
+        FRAME_W = 1080; FRAME_H = 2160;
+        VIEW_W = 1080; VIEW_H = 2160;
+      }
       hiMode = computeHiMode();
       if (hiMode) { VIEW_W = 3840; VIEW_H = 2160; sizeCanvas(); }
+      if (usePortraitSet) sizeCanvas();
       loadFrames();
       // Safety net only: if tier 1 somehow stalls, tier 2 still starts.
       setTimeout(function () { if (hiMode && !hiStarted) { hiStarted = true; loadHiFrames(); } }, 45000);
