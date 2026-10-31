@@ -71,6 +71,7 @@
   var anchorsAttempted = 0, anchorsOK = 0;
   var framesAttempted = 0, framesOK = 0;
   var framesActive = false, framesGaveUp = false, drawnFrame = -1;
+  var drawnKey = ""; // composite paint key incl. blend step (drawFrame)
   var scrollDir = 1;        // last observed scrub direction (+1 forward)
   var currentFrameIdx = 0;  // lookahead origin for the fill-in order
   /* Tier 2 (quality): a second frame set at 3840x2160 (AVIF only),
@@ -139,7 +140,7 @@
       canvas.width = VIEW_W;
       canvas.height = VIEW_H;
     }
-    drawnFrame = -1; // aspect may have changed: force a repaint
+    drawnFrame = -1; drawnKey = ""; // aspect may have changed: force a repaint
     drawCurrent();
   }
   window.addEventListener("resize", sizeCanvas);
@@ -158,57 +159,88 @@
     var fi = Math.round(t * FRAME_FPS);
     return Math.max(0, Math.min(FRAME_COUNT - 1, fi));
   }
-  function drawFrame(fi) {
-    // Paint the loaded frame nearest the eased position, preferring
-    // the side the viewer is moving toward. Anchors span the whole
-    // tour from the start, so a near frame exists at any position
-    // long before the fill-in completes. In tier-2 mode the exact
-    // 3840 frame wins when present, its 1080 twin otherwise; the
-    // widening search checks position first (nearest wins), and at
-    // each candidate prefers the 3840 version. drawnFrame stores a
-    // composite key (index * 2 + tier) so a frame repaints when its
-    // sharper twin replaces it at the same index.
-    var idx = -1, hi = false;
+  // Resolve the paintable frame nearest an index, preferring the side
+  // the viewer is moving toward. Anchors span the whole tour from the
+  // start, so a near frame exists at any position long before fill-in
+  // completes. In tier-2 mode the exact 3840 frame wins when present,
+  // its 1080 twin otherwise. Returns {idx, hi} or null.
+  function pickLoaded(fi) {
     if (!hiMode) {
-      if (frameState[fi] === 1) idx = fi;
-      else {
-        for (var d0 = 1; d0 < FRAME_COUNT; d0++) {
-          var fwd0 = fi + d0 * scrollDir, back0 = fi - d0 * scrollDir;
-          if (fwd0 >= 0 && fwd0 < FRAME_COUNT && frameState[fwd0] === 1) { idx = fwd0; break; }
-          if (back0 >= 0 && back0 < FRAME_COUNT && frameState[back0] === 1) { idx = back0; break; }
-          if (fi + d0 >= FRAME_COUNT && fi - d0 < 0) break;
-        }
+      if (frameState[fi] === 1) return { idx: fi, hi: false };
+      for (var d0 = 1; d0 < FRAME_COUNT; d0++) {
+        var fwd0 = fi + d0 * scrollDir, back0 = fi - d0 * scrollDir;
+        if (fwd0 >= 0 && fwd0 < FRAME_COUNT && frameState[fwd0] === 1) return { idx: fwd0, hi: false };
+        if (back0 >= 0 && back0 < FRAME_COUNT && frameState[back0] === 1) return { idx: back0, hi: false };
+        if (fi + d0 >= FRAME_COUNT && fi - d0 < 0) break;
       }
-    } else if (hiState[fi] === 1) { idx = fi; hi = true; }
-    else if (frameState[fi] === 1) { idx = fi; }
-    else {
-      for (var d = 1; d < FRAME_COUNT; d++) {
-        var cands = [fi + d * scrollDir, fi - d * scrollDir];
-        var done = false;
-        for (var ci = 0; ci < 2; ci++) {
-          var x = cands[ci];
-          if (x < 0 || x >= FRAME_COUNT) continue;
-          if (hiState[x] === 1) { idx = x; hi = true; done = true; break; }
-          if (frameState[x] === 1) { idx = x; done = true; break; }
-        }
-        if (done) break;
-        if (fi + d >= FRAME_COUNT && fi - d < 0) break;
-      }
+      return null;
     }
-    if (idx < 0) return;
+    if (hiState[fi] === 1) return { idx: fi, hi: true };
+    if (frameState[fi] === 1) return { idx: fi, hi: false };
+    for (var d = 1; d < FRAME_COUNT; d++) {
+      var cands = [fi + d * scrollDir, fi - d * scrollDir];
+      for (var ci = 0; ci < 2; ci++) {
+        var x = cands[ci];
+        if (x < 0 || x >= FRAME_COUNT) continue;
+        if (hiState[x] === 1) return { idx: x, hi: true };
+        if (frameState[x] === 1) return { idx: x, hi: false };
+      }
+      if (fi + d >= FRAME_COUNT && fi - d < 0) break;
+    }
+    return null;
+  }
+  function paintPick(p) {
+    if (p.hi) drawCover(hiFrames[p.idx], hiFrames[p.idx].naturalWidth || 3840, hiFrames[p.idx].naturalHeight || 2160);
+    else drawCover(frames[p.idx], FRAME_W, FRAME_H);
+  }
+  var lastPaintPos = -1;
+  function drawFrame() {
+    // Temporal blend. The stored frames are 12 per second, so painting
+    // only the single nearest one makes scrolling visibly step from
+    // frame to frame — the "frame by frame" judder. Instead, the eased
+    // position's fractional part crossfades the two bracketing frames:
+    // the base frame paints fully, the next frame paints over it at
+    // fractional alpha (12 sub-steps). In-between positions become
+    // continuous blends and the stepping disappears. Blending applies
+    // only between the two EXACT bracketing frames (a substitute would
+    // smear), and only at low paint-to-paint speeds (during a fast
+    // sweep, motion masks the steps and the second draw is skipped).
+    var pos = shownTime * FRAME_FPS;
+    var i0 = Math.floor(pos);
+    if (i0 < 0) i0 = 0;
+    if (i0 > FRAME_COUNT - 1) i0 = FRAME_COUNT - 1;
+    var frac = pos - i0;
+    var p0 = pickLoaded(i0);
+    if (!p0) return;
     // Never leap to a far-away frame mid-scroll: if the nearest loaded
     // frame is more than ~2 s of tour away and something is already on
     // screen, hold the current picture until fill-in closes the gap.
-    // (The far jump + snap-back was a visible "glitch" while scrolling.)
-    if (drawnFrame >= 0 && Math.abs(idx - fi) > 24) return;
-    var key = idx * 2 + (hi ? 1 : 0);
-    if (key === drawnFrame) return;
-    drawnFrame = key;
-    if (hi) drawCover(hiFrames[idx], hiFrames[idx].naturalWidth || 3840, hiFrames[idx].naturalHeight || 2160);
-    else drawCover(frames[idx], FRAME_W, FRAME_H);
+    if (drawnFrame >= 0 && Math.abs(p0.idx - i0) > 24) return;
+    var p1 = null, aStep = 0;
+    var slowEnough = lastPaintPos < 0 || Math.abs(pos - lastPaintPos) <= 1.5;
+    if (slowEnough && frac > 0.02 && i0 + 1 < FRAME_COUNT && p0.idx === i0) {
+      var exact1 = null;
+      if (hiMode) {
+        if (hiState[i0 + 1] === 1) exact1 = { idx: i0 + 1, hi: true };
+        else if (frameState[i0 + 1] === 1) exact1 = { idx: i0 + 1, hi: false };
+      } else if (frameState[i0 + 1] === 1) exact1 = { idx: i0 + 1, hi: false };
+      if (exact1) { p1 = exact1; aStep = Math.round(frac * 12); }
+    }
+    var key = (p0.idx * 2 + (p0.hi ? 1 : 0)) + "|" + (p1 ? (p1.idx * 2 + (p1.hi ? 1 : 0)) : -1) + "|" + aStep;
+    if (key === drawnKey) return;
+    drawnKey = key;
+    drawnFrame = p0.idx * 2 + (p0.hi ? 1 : 0);
+    lastPaintPos = pos;
+    paintPick(p0);
+    if (p1 && aStep > 0) {
+      ctx.save();
+      ctx.globalAlpha = aStep / 12;
+      paintPick(p1);
+      ctx.restore();
+    }
   }
   function drawCurrent() {
-    if (framesActive) { drawFrame(frameIndexFor(shownTime)); return; }
+    if (framesActive) { drawFrame(); return; }
     if (videoReady && video.readyState >= 2 && video.videoWidth) {
       drawCover(video, video.videoWidth, video.videoHeight);
     } else if (posterReady) {
@@ -575,9 +607,9 @@
         currentFrameIdx = fiNow;
       }
       if (framesActive) {
-        // Frame path: paint the loaded frame nearest the eased
-        // position. No seeking, no decoder — drawImage only.
-        drawFrame(fiNow);
+        // Frame path: paint the eased position with a temporal blend
+        // of its two bracketing frames. No seeking, no decoder.
+        drawFrame();
       } else if (videoReady) {
       /* Fallback-only seek pacing. The encode is 24 fps (one frame =
          ~41.7 ms), so seeking in steps finer than a frame is wasted
