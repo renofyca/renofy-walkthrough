@@ -60,7 +60,11 @@
      frames then fill in around the viewer's position. */
   var ANCHOR_STEP = 12;
   var ANCHORS = [];
-  for (var ai = 0; ai < FRAME_COUNT; ai += ANCHOR_STEP) ANCHORS.push(ai);
+  function buildAnchors() {
+    ANCHORS = [];
+    for (var ai = 0; ai < FRAME_COUNT; ai += ANCHOR_STEP) ANCHORS.push(ai);
+  }
+  buildAnchors();
   var frames = new Array(FRAME_COUNT);
   var frameState = new Uint8Array(FRAME_COUNT); // 0 pending, 1 ok, 2 failed
   var frameRequested = new Uint8Array(FRAME_COUNT);
@@ -192,6 +196,11 @@
       }
     }
     if (idx < 0) return;
+    // Never leap to a far-away frame mid-scroll: if the nearest loaded
+    // frame is more than ~2 s of tour away and something is already on
+    // screen, hold the current picture until fill-in closes the gap.
+    // (The far jump + snap-back was a visible "glitch" while scrolling.)
+    if (drawnFrame >= 0 && Math.abs(idx - fi) > 24) return;
     var key = idx * 2 + (hi ? 1 : 0);
     if (key === drawnFrame) return;
     drawnFrame = key;
@@ -333,7 +342,7 @@
     if (framesActive) drawCurrent();
   }
   function loadFrames() {
-    var anchorPtr = 0, POOL = 6;
+    var anchorPtr = 0, POOL = usePortraitSet ? 8 : 6;
     function nextIndex() {
       while (anchorPtr < ANCHORS.length) {
         var a = ANCHORS[anchorPtr++];
@@ -356,7 +365,19 @@
       var i = nextIndex();
       if (i < 0) return;
       var img = new Image();
-      img.onload = function () { frames[i] = img; frameSettled(i, true); worker(); };
+      try { img.decoding = "async"; } catch (e) { /* older browsers */ }
+      img.onload = function () {
+        frames[i] = img;
+        // Settle only once the bitmap is fully decoded. A frame that
+        // has merely finished downloading still hitches the first time
+        // it is painted — worst with large AVIF stills on phone CPUs —
+        // and that hitch is exactly the stutter seen while scrolling.
+        // Decode-warm frames paint instantly.
+        if (img.decode) {
+          img.decode().then(function () { frameSettled(i, true); worker(); },
+                            function () { frameSettled(i, true); worker(); });
+        } else { frameSettled(i, true); worker(); }
+      };
       img.onerror = function () { frameSettled(i, false); worker(); };
       img.src = frameURL(i);
     }
@@ -389,10 +410,15 @@
       var i = nextIndex();
       if (i < 0) return;
       var img = new Image();
+      try { img.decoding = "async"; } catch (e) { /* older browsers */ }
       img.onload = function () {
-        hiFrames[i] = img; hiState[i] = 1;
-        if (framesActive) drawCurrent(); // sharpen in place
-        worker();
+        hiFrames[i] = img;
+        var done = function () {
+          hiState[i] = 1;
+          if (framesActive) drawCurrent(); // sharpen in place
+          worker();
+        };
+        if (img.decode) img.decode().then(done, done); else done();
       };
       img.onerror = function () { hiState[i] = 2; worker(); };
       img.src = hiFrameURL(i);
@@ -455,6 +481,11 @@
         FRAME_DIR = "assets/frames-portrait/";
         FRAME_W = 1080; FRAME_H = 2160;
         VIEW_W = 1080; VIEW_H = 2160;
+        // Denser safety net on phones: an anchor every half second
+        // instead of every second, so wherever fill-in has not reached
+        // yet, the nearest paintable frame is at most ~6 frames away —
+        // the bigger step was visible as glitching while scrolling.
+        ANCHOR_STEP = 6; buildAnchors();
       }
       hiMode = computeHiMode();
       if (hiMode) { VIEW_W = 3840; VIEW_H = 2160; sizeCanvas(); }
