@@ -25,7 +25,7 @@
   var VIDEO_URL = pickVideoURL();
   var video = document.getElementById("walkVideo");
   var canvas = document.getElementById("walkCanvas");
-  var ctx = canvas.getContext("2d");
+  var ctx = canvas.getContext("2d", { desynchronized: true });
   var walk = document.getElementById("walk");
   var stage = walk.querySelector(".walk-stage");
   var steps = Array.prototype.slice.call(document.querySelectorAll(".step"));
@@ -75,13 +75,25 @@
   var scrollDir = 1;        // last observed scrub direction (+1 forward)
   var currentFrameIdx = 0;  // lookahead origin for the fill-in order
   /* Tier 2 (quality): a second frame set at 3840x2160 (AVIF only),
-     loaded anchor-first alongside tier 1 when the display can
-     actually show the extra detail and the connection is not
-     save-data / slow. While a tier-2 frame is in flight its tier-1
-     twin is what paints, so the tour is never blank — the frame
-     sharpens in place when the 3840 version lands. The canvas
-     backing rises to 3840x2160 in this mode; phones and smaller
-     screens keep exactly the tier-1 behaviour. */
+     loaded when the display can actually show the extra detail and
+     the connection is not save-data / slow. While a tier-2 frame is
+     in flight its tier-1 twin is what paints, so the tour is never
+     blank — the frame sharpens in place when the 3840 version lands.
+
+     Smoothness rework (Dec 18, owner: "still not smooth, getting
+     stuck" on a 4K desktop): the old tier 2 downloaded and decoded
+     ALL 840 3840 frames (~246 MB) and painted temporal blends on a
+     3840x2160 canvas. 840 decoded 3840 bitmaps are ~28 GB — no
+     browser keeps them resident, so it purged decoded data and
+     drawImage re-decoded AVIF synchronously mid-scroll: the sticking.
+     The blend also cost two 8.3 MP draws per sub-step. Now: the
+     canvas backing caps at 2560x1440 (still well above tier 1, so
+     the 4K screen keeps the sharpness gain; blend cost drops ~56%),
+     tier-2 frames are decoded once into 2560-wide ImageBitmaps, and
+     only a window around the viewer is held — far bitmaps are closed
+     and re-fetched (from HTTP cache) if the viewer returns, with the
+     tier-1 twin painting meanwhile. Phones and smaller screens keep
+     exactly the tier-1 behaviour. */
   var hiMode = false;
   var hiStarted = false;
   var hiFrames = new Array(FRAME_COUNT);
@@ -190,8 +202,10 @@
     return null;
   }
   function paintPick(p) {
-    if (p.hi) drawCover(hiFrames[p.idx], hiFrames[p.idx].naturalWidth || 3840, hiFrames[p.idx].naturalHeight || 2160);
-    else drawCover(frames[p.idx], FRAME_W, FRAME_H);
+    if (p.hi) {
+      var hf = hiFrames[p.idx];
+      drawCover(hf, hf.naturalWidth || hf.width || 3840, hf.naturalHeight || hf.height || 2160);
+    } else drawCover(frames[p.idx], FRAME_W, FRAME_H);
   }
   var lastPaintPos = -1;
   function drawFrame() {
@@ -371,10 +385,13 @@
         else { startVideoFallback(); return; }
       }
     }
-    if (framesActive) drawCurrent();
+    // Repaint only when the settled frame could change what is on
+    // screen; repainting on every one of 840 settles steals paint
+    // time from the scroll itself.
+    if (framesActive && Math.abs(i - currentFrameIdx) <= 30) drawCurrent();
   }
   function loadFrames() {
-    var anchorPtr = 0, POOL = usePortraitSet ? 8 : 6;
+    var anchorPtr = 0, POOL = usePortraitSet ? 8 : 10;
     function nextIndex() {
       while (anchorPtr < ANCHORS.length) {
         var a = ANCHORS[anchorPtr++];
@@ -416,47 +433,80 @@
     for (var k = 0; k < POOL; k++) worker();
   }
 
-  /* Tier-2 loader: same anchor-first, viewer-relative fill-in as
-     tier 1, smaller pool (the files are ~3x larger). It never drives
-     the loader percentage and never blocks the tour — tier 1 alone
-     decides when the walk goes live; tier 2 only sharpens. */
+  /* Tier-2 loader: windowed around the viewer (see the tier-2 note
+     above). Only frames within HI_LOAD_RADIUS of the current position
+     are fetched, nearest-ahead first; bitmaps beyond HI_KEEP_RADIUS
+     are closed and forgotten, so resident tier-2 memory stays bounded
+     (~281 frames x 2560x1440) instead of growing to all 840. It never
+     drives the loader percentage and never blocks the tour — tier 1
+     alone decides when the walk goes live; tier 2 only sharpens. */
+  var HI_LOAD_RADIUS = 100, HI_KEEP_RADIUS = 140, HI_POOL = 3;
+  var hiWorkers = 0, lastHiKickIdx = -999;
   function hiFrameURL(i) { return "assets/frames-3840/f" + ("0000" + i).slice(-4) + ".avif?v=" + FRAME_VER; }
-  function loadHiFrames() {
-    var anchorPtr = 0, POOL = 4;
-    function nextIndex() {
-      while (anchorPtr < ANCHORS.length) {
-        var a = ANCHORS[anchorPtr++];
-        if (!hiRequested[a]) { hiRequested[a] = 1; return a; }
-      }
-      var best = -1, bestScore = Infinity;
-      for (var i = 0; i < FRAME_COUNT; i++) {
-        if (hiRequested[i]) continue;
-        var ahead = (i - currentFrameIdx) * scrollDir;
-        var score = ahead >= 0 ? ahead : 100000 - ahead;
-        if (score < bestScore) { bestScore = score; best = i; }
-      }
-      if (best >= 0) hiRequested[best] = 1;
-      return best;
+  function hiNextIndex() {
+    var lo = Math.max(0, currentFrameIdx - HI_LOAD_RADIUS);
+    var hi = Math.min(FRAME_COUNT - 1, currentFrameIdx + HI_LOAD_RADIUS);
+    var best = -1, bestScore = Infinity;
+    for (var i = lo; i <= hi; i++) {
+      if (hiRequested[i]) continue;
+      var ahead = (i - currentFrameIdx) * scrollDir;
+      var score = ahead >= 0 ? ahead : 100000 - ahead;
+      if (score < bestScore) { bestScore = score; best = i; }
     }
-    function worker() {
-      var i = nextIndex();
-      if (i < 0) return;
-      var img = new Image();
-      try { img.decoding = "async"; } catch (e) { /* older browsers */ }
-      img.onload = function () {
-        hiFrames[i] = img;
-        var done = function () {
-          hiState[i] = 1;
-          if (framesActive) drawCurrent(); // sharpen in place
-          worker();
-        };
-        if (img.decode) img.decode().then(done, done); else done();
-      };
-      img.onerror = function () { hiState[i] = 2; worker(); };
-      img.src = hiFrameURL(i);
-    }
-    for (var k = 0; k < POOL; k++) worker();
+    if (best >= 0) hiRequested[best] = 1;
+    return best;
   }
+  function hiWorker() {
+    var i = hiNextIndex();
+    if (i < 0) { hiWorkers--; return false; }
+    var img = new Image();
+    try { img.decoding = "async"; } catch (e) { /* older browsers */ }
+    img.onload = function () {
+      var done = function (bmp) {
+        // If the browser ignored the resize options, don't retain a
+        // full 3840 bitmap — fall back to the Image, whose decoded
+        // data the browser can purge under memory pressure.
+        if (bmp && bmp.width > 2560) { try { bmp.close(); } catch (e) { /* noop */ } bmp = null; }
+        hiFrames[i] = bmp || img;
+        hiState[i] = 1;
+        if (framesActive && Math.abs(i - currentFrameIdx) <= 30) drawCurrent(); // sharpen in place
+        hiWorker();
+      };
+      // Decode once, resized to the canvas cap, off the paint path.
+      // The Image (and its encoded bytes) is then droppable, and the
+      // bitmap paints with no possible re-decode.
+      if (window.createImageBitmap) {
+        try {
+          createImageBitmap(img, { resizeWidth: 2560, resizeHeight: 1440, resizeQuality: "high" })
+            .then(done, function () { done(null); });
+          return;
+        } catch (e) { /* fall through to plain decode */ }
+      }
+      if (img.decode) img.decode().then(function () { done(null); }, function () { done(null); });
+      else done(null);
+    };
+    img.onerror = function () { hiState[i] = 2; hiWorker(); };
+    img.src = hiFrameURL(i);
+    return true;
+  }
+  function hiKick() {
+    // hiWorker returns false when the window has nothing left to
+    // fetch; without that signal this loop would spin forever
+    // spawning workers that immediately stand down.
+    while (hiWorkers < HI_POOL) { hiWorkers++; if (!hiWorker()) break; }
+  }
+  function evictHiFrames() {
+    for (var i = 0; i < FRAME_COUNT; i++) {
+      if (hiState[i] === 1 && Math.abs(i - currentFrameIdx) > HI_KEEP_RADIUS) {
+        var f = hiFrames[i];
+        if (f && f.close) { try { f.close(); } catch (e) { /* already closed */ } }
+        hiFrames[i] = null;
+        hiState[i] = 0;
+        hiRequested[i] = 0; // re-fetchable from cache if the viewer returns
+      }
+    }
+  }
+  function loadHiFrames() { hiKick(); }
   /* Tier-2 gate: AVIF frames only, and only where the extra pixels
      are visible — the stage's device-pixel width (CSS width x
      devicePixelRatio) must reach 2000 — and the connection is not
@@ -520,7 +570,11 @@
         ANCHOR_STEP = 6; buildAnchors();
       }
       hiMode = computeHiMode();
-      if (hiMode) { VIEW_W = 3840; VIEW_H = 2160; sizeCanvas(); }
+      // Cap the backing store at 2560x1440 even on a 4K stage: two
+      // blended 3840x2160 draws per sub-step was the paint cost
+      // behind the sticking, and 2560 still resolves far more than
+      // the tier-1 frames on a 4K screen.
+      if (hiMode) { VIEW_W = 2560; VIEW_H = 1440; sizeCanvas(); }
       if (usePortraitSet) sizeCanvas();
       loadFrames();
       // Safety net only: if tier 1 somehow stalls, tier 2 still starts.
@@ -537,11 +591,19 @@
   })();
 
   /* ---------------- Scroll -> time ---------------- */
+  /* Scroll geometry is cached and refreshed on resize: reading
+     getBoundingClientRect()/offsetHeight every rAF tick, right after
+     the previous tick's style writes, forced a layout pass per frame. */
+  var walkTop = 0, walkTotal = 1;
+  function measureWalk() {
+    walkTop = walk.getBoundingClientRect().top + (window.scrollY || window.pageYOffset || 0);
+    walkTotal = Math.max(1, walk.offsetHeight - window.innerHeight);
+  }
+  measureWalk();
+  window.addEventListener("resize", measureWalk);
+  window.addEventListener("load", measureWalk);
   function scrollProgress() {
-    var rect = walk.getBoundingClientRect();
-    var total = walk.offsetHeight - window.innerHeight;
-    if (total <= 0) return 0;
-    var p = -rect.top / total;
+    var p = ((window.scrollY || window.pageYOffset || 0) - walkTop) / walkTotal;
     return Math.max(0, Math.min(1, p));
   }
   /* Steps are driven per-frame from the SAME eased display progress
@@ -567,10 +629,14 @@
       var d = sf - (i + 0.5);
       var o = (0.5 + STEP_FADE / 2 - Math.abs(d)) / STEP_FADE;
       o = Math.max(0, Math.min(1, o));
-      var st = steps[i].style;
-      st.opacity = o.toFixed(3);
-      st.transform = "translateY(" + ((1 - o) * 14).toFixed(1) + "px)";
-      st.visibility = o <= 0 ? "hidden" : "visible";
+      var oKey = o.toFixed(3);
+      if (steps[i]._oKey !== oKey) { // write styles only on change
+        steps[i]._oKey = oKey;
+        var st = steps[i].style;
+        st.opacity = oKey;
+        st.transform = "translateY(" + ((1 - o) * 14).toFixed(1) + "px)";
+        st.visibility = o <= 0 ? "hidden" : "visible";
+      }
       if (o > bestO) { bestO = o; best = i; }
     }
     if (best !== displayStep) {
@@ -582,7 +648,8 @@
   function tick(now) {
     if (!inView) { rafId = null; lastTickMs = 0; return; }
     var p = scrollProgress();
-    progressFill.style.width = (p * 100).toFixed(2) + "%";
+    var pKey = (p * 100).toFixed(2);
+    if (pKey !== tick._pKey) { tick._pKey = pKey; progressFill.style.width = pKey + "%"; }
     if (duration > 0) {
       /* Frame-rate-independent ease. The old code applied 0.16 per rAF
          tick, so on 120 Hz+ monitors the approach ran ~2x faster than
@@ -605,6 +672,13 @@
       if (fiNow !== currentFrameIdx) {
         scrollDir = fiNow > currentFrameIdx ? 1 : -1;
         currentFrameIdx = fiNow;
+        // Keep the tier-2 window centred on the viewer: fetch ahead
+        // as they move, release bitmaps left far behind.
+        if (hiStarted && Math.abs(fiNow - lastHiKickIdx) >= 20) {
+          lastHiKickIdx = fiNow;
+          evictHiFrames();
+          hiKick();
+        }
       }
       if (framesActive) {
         // Frame path: paint the eased position with a temporal blend
